@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Book, Fault, check } from './book.js';
 import { metrics, observe } from './metrics.js';
+import { WriteQueue } from './write-queue.js';
 
 const dir = process.env.DATA_DIR || 'data';
 mkdirSync(dir,{recursive:true});
@@ -12,11 +13,14 @@ function secret(name) {
   const path = join(dir,name.toLowerCase());
   try { writeFileSync(path,randomBytes(32).toString('hex'),{flag:'wx',mode:0o600}); }
   catch (err) { if (err.code !== 'EEXIST') throw err; }
-  return readFileSync(path,'utf8').trim();
+  const value = readFileSync(path,'utf8').trim();
+  if (!value) throw new Error(`Empty credential file: ${path}`);
+  return value;
 }
 const admin = secret('ADMIN_KEY'), signing = secret('TOKEN_SECRET');
 const dbPath = join(dir,'book.sqlite');
 const book = new Book(dbPath);
+const writes = new WriteQueue(book);
 const eq = (a,b) => {
   const x = Buffer.from(a || ''), y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x,y);
@@ -30,8 +34,10 @@ function token(client) {
 function investor(req) {
   const match = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/i.exec(req.headers.authorization || '');
   if (match && match[1] === jwtHeader && eq(match[3],sign(match[1]+'.'+match[2]))) {
-    const payload = JSON.parse(Buffer.from(match[2],'base64url'));
-    if (payload.exp > Date.now()/1000) {
+    let payload;
+    try { payload = JSON.parse(Buffer.from(match[2],'base64url')); }
+    catch { throw new Fault(401,'unauthorized'); }
+    if (typeof payload?.sub === 'string' && Number.isSafeInteger(payload.exp) && payload.exp > Date.now()/1000) {
       const client = book.client(payload.sub);
       if (client) return client;
     }
@@ -39,11 +45,14 @@ function investor(req) {
   throw new Fault(401,'unauthorized');
 }
 async function json(req) {
+  const limit = 65536;
+  if (Number(req.headers['content-length']) > limit) throw new Fault(413,'body_too_large');
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Keep the socket writable so the caller receives the 413 even mid-upload.
+  for await (const chunk of req.iterator({destroyOnReturn:false})) {
     size += chunk.length;
-    if (size > 65536) throw new Fault(413,'body_too_large');
+    if (size > limit) throw new Fault(413,'body_too_large');
     chunks.push(chunk);
   }
   let value;
@@ -59,18 +68,27 @@ const routes = [
     return {status:'ready'};
   }],
   ['GET','/metrics',() => book.tx(() => metrics(book),false)],
-  ['POST','/clients',async c => book.seed(await json(c.req)),'admin'],
+  ['POST','/clients',async c => {
+    const body = await json(c.req);
+    return writes.submit(() => book.seed(body));
+  },'admin'],
   ['POST','/auth/token',async c => {
     const {client_code} = await json(c.req);
     check(typeof client_code === 'string');
     if (!book.client(client_code)) throw new Fault(404,'client_not_found');
     return {token:token(client_code),token_type:'Bearer'};
   },'admin'],
-  ['POST','/issues',async c => book.create(await json(c.req)),'admin'],
+  ['POST','/issues',async c => {
+    const body = await json(c.req);
+    return writes.submit(() => book.create(body));
+  },'admin'],
   ['GET','/issues/:id',c => book.tx(() => book.state(c.id),false)],
-  ['POST','/issues/:id/close',c => book.close(c.id),'admin'],
-  ['POST','/issues/:id/applications',async c => book.apply(c.id,c.user,c.req.headers['idempotency-key'],await json(c.req)),'investor'],
-  ['POST','/applications/:id/withdraw',c => book.withdraw(c.id,c.user),'investor']
+  ['POST','/issues/:id/close',c => writes.submit(() => book.close(c.id)),'admin'],
+  ['POST','/issues/:id/applications',async c => {
+    const body = await json(c.req);
+    return writes.submit(() => book.apply(c.id,c.user,c.req.headers['idempotency-key'],body));
+  },'investor'],
+  ['POST','/applications/:id/withdraw',c => writes.submit(() => book.withdraw(c.id,c.user)),'investor']
 ].map(([method,path,handle,auth]) => ({method,path,handle,auth,re:new RegExp('^'+path.replace(':id','([a-zA-Z0-9_-]+)')+'$')}));
 const server = http.createServer(async (req,res) => {
   const start = performance.now(), request_id = randomUUID();
@@ -92,6 +110,8 @@ const server = http.createServer(async (req,res) => {
   }
   const plain = typeof body === 'string';
   res.setHeader('X-Request-Id',request_id);
+  res.setHeader('Cache-Control','no-store');
+  if (status === 413) res.setHeader('Connection','close');
   res.setHeader('Content-Type',plain ? 'text/plain; version=0.0.4' : 'application/json');
   if (replay) res.setHeader('Idempotent-Replay','true');
   res.statusCode = status;

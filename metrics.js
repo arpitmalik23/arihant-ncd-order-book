@@ -13,11 +13,19 @@ export function metrics(book) {
     out.push(`# TYPE ${name} ${type}`);
     for (const row of rows) out.push(name + format(row));
   };
-  const events = book.sql('SELECT * FROM events').all();
-  family('ncd_applications_accepted_total','counter',events.filter(e => e.outcome === 'accepted'),e => `{issue="${e.issue}",category="${e.category}"} ${e.n}`);
+  const categories = book.sql(`
+    SELECT c.issue,c.code,c.quota-c.used available,coalesce(e.n,0) accepted
+    FROM cats c LEFT JOIN events e
+      ON e.issue=c.issue AND e.category=c.code AND e.outcome='accepted'
+  `).all();
+  family('ncd_applications_accepted_total','counter',categories,e => `{issue="${e.issue}",category="${e.code}"} ${e.accepted}`);
   family('ncd_applications_declined_total','counter',book.sql("SELECT issue,outcome,sum(n) n FROM events WHERE outcome NOT IN ('accepted','withdrawn') GROUP BY issue,outcome").all(),e => `{issue="${e.issue}",reason="${e.outcome}"} ${e.n}`);
-  family('ncd_withdrawals_total','counter',book.sql("SELECT issue,sum(n) n FROM events WHERE outcome='withdrawn' GROUP BY issue").all(),e => `{issue="${e.issue}"} ${e.n}`);
-  family('ncd_units_available','gauge',book.sql('SELECT issue,code,quota-used n FROM cats').all(),e => `{issue="${e.issue}",category="${e.code}"} ${e.n}`);
+  const withdrawals = book.sql(`
+    SELECT i.id issue,coalesce(sum(e.n),0) n FROM issues i
+    LEFT JOIN events e ON e.issue=i.id AND e.outcome='withdrawn' GROUP BY i.id
+  `).all();
+  family('ncd_withdrawals_total','counter',withdrawals,e => `{issue="${e.issue}"} ${e.n}`);
+  family('ncd_units_available','gauge',categories,e => `{issue="${e.issue}",category="${e.code}"} ${e.available}`);
   family('ncd_series_units_available','gauge',book.sql('SELECT issue,code,cap-used n FROM series').all(),e => `{issue="${e.issue}",series="${e.code}"} ${e.n}`);
   const name = 'ncd_http_request_duration_seconds';
   out.push('# TYPE '+name+' histogram');

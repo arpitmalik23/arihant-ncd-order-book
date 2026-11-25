@@ -26,22 +26,53 @@ export class Book {
       CREATE TABLE IF NOT EXISTS events(issue TEXT, category TEXT, outcome TEXT, n INTEGER, PRIMARY KEY(issue,category,outcome));
     `);
     this.cache = new Map();
+    this.inBatch = false;
   }
   sql(query) {
     if (!this.cache.has(query)) this.cache.set(query, this.db.prepare(query));
     return this.cache.get(query);
   }
   tx(fn, write = true) {
+    // Each operation already owns a savepoint inside the batch's write transaction.
+    if (this.inBatch) return fn();
     this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try { const value = fn(); this.db.exec('COMMIT'); return value; }
-    catch (err) { this.db.exec('ROLLBACK'); throw err; }
+    catch (err) {
+      // SQLite can roll back automatically on storage errors.
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  batch(operations) {
+    return this.tx(() => {
+      this.inBatch = true;
+      try {
+        const results = [];
+        for (const operation of operations) {
+          this.db.exec('SAVEPOINT booking');
+          try {
+            results.push({ value: operation() });
+          } catch (error) {
+            if (!(error instanceof Fault)) throw error;
+            this.db.exec('ROLLBACK TO booking');
+            results.push({ error });
+          }
+          this.db.exec('RELEASE booking');
+        }
+        return results;
+      } finally {
+        this.inBatch = false;
+      }
+    });
   }
   client(id) { return this.sql('SELECT * FROM clients WHERE client=?').get(id); }
   seed({ client_code, pan, category }) {
     check(code(client_code) && typeof pan === 'string' && /^[A-Z]{5}\d{4}[A-Z]$/.test(pan) && categories.includes(category));
     const inserted = this.sql('INSERT INTO clients VALUES(?,?,?) ON CONFLICT DO NOTHING').run(client_code, pan, category).changes;
-    const prior = this.client(client_code);
-    if (prior.pan !== pan || prior.category !== category) throw new Fault(409, 'client_conflict');
+    if (!inserted) {
+      const prior = this.client(client_code);
+      if (prior.pan !== pan || prior.category !== category) throw new Fault(409, 'client_conflict');
+    }
     return result(inserted ? 201 : 200, { client_code, category, pan_masked: mask(pan) });
   }
   create({ name, face_value_paise: face, min_units: min, series, categories: cats }) {
@@ -106,11 +137,17 @@ export class Book {
       if (!cat || total > cat.quota-cat.used) return decline('category_exhausted');
       const short = stocks.findIndex((s,j) => s.left < lines[j].units);
       if (short >= 0) return decline('series_exhausted',{series:lines[short].series});
-      const current = this.sql('SELECT amount FROM exposure WHERE issue=? AND category=? AND pan=?').get(id,category,pan)?.amount ?? 0;
-      if (cat.lim !== null && amount > cat.lim-current) return decline('pan_limit_exceeded');
+      // Reserve the PAN balance with one indexed upsert. Check the first
+      // reservation as well as the update path for a PAN with existing bookings.
+      if (cat.lim !== null && amount > cat.lim) return decline('pan_limit_exceeded');
+      const reserved = this.sql(`
+        INSERT INTO exposure(issue,category,pan,amount) VALUES(?,?,?,?)
+        ON CONFLICT(issue,category,pan) DO UPDATE SET amount=amount+excluded.amount
+        WHERE ? IS NULL OR amount<=?-excluded.amount
+      `).run(id,category,pan,amount,cat.lim,cat.lim).changes;
+      if (!reserved) return decline('pan_limit_exceeded');
       this.sql('UPDATE cats SET used=used+? WHERE issue=? AND code=?').run(total,id,category);
       for (const l of lines) this.sql('UPDATE series SET used=used+? WHERE issue=? AND code=?').run(l.units,id,l.series);
-      this.sql('INSERT INTO exposure VALUES(?,?,?,?) ON CONFLICT(issue,category,pan) DO UPDATE SET amount=amount+excluded.amount').run(id,category,pan,amount);
       this.sql('UPDATE issues SET seq=seq+1 WHERE id=?').run(id);
       const receipt = {application_id:randomUUID(),issue_id:id,client_code:client,pan_masked:mask(pan),category,lines,total_units:total,amount_paise:amount,sequence_no:issue.seq+1,status:'accepted'};
       this.sql('INSERT INTO apps(id,issue,client,idem,request,receipt) VALUES(?,?,?,?,?,?)').run(receipt.application_id,id,client,key,normalized,JSON.stringify(receipt));
