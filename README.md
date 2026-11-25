@@ -53,7 +53,7 @@ Apply with `{"lines":[{"series":"S1","units":20},{"series":"S2","units":30}]}`. 
 
 ## Tests and opening-minute burst
 
-Run `npm test` under Node 24+. The HTTP integration test uses a temporary database and restarts the server to check persistence.
+Run `npm test` under Node 24+. Tests cover HTTP concurrency, restart and replay, isolation of invalid requests in a group commit, rollback on storage or commit failure, and sequence ordering across the issue-close boundary.
 
 Set `ADMIN_KEY` to the target service’s key and run:
 
@@ -67,7 +67,7 @@ With a default Compose setup, run directly inside the container:
 docker compose exec -T api sh -c 'ADMIN_KEY=$(cat /data/admin_key) node burst.js'
 ```
 
-The runner defaults to 20,000 clients and 256 concurrent client workflows. Set `CLIENTS` (20–250,000) and `CONCURRENCY` to adjust. Each run creates a fresh issue, seeds synthetic clients, reverses series order across requests, pairs some clients by PAN, duplicates 10% of requests and starts closing after 70% of client workflows finish. It polls issue snapshots, prints outcomes and latency percentiles, and checks the final category and series balances against successful receipts. Each run adds persistent test data.
+The runner defaults to 20,000 clients and 256 concurrent client workflows. Set `CLIENTS` (20–250,000) and `CONCURRENCY` to adjust. Each run creates a fresh issue, seeds synthetic clients, reverses series order across requests, pairs some clients by PAN, duplicates 10% of requests and starts closing after 70% of client workflows finish. It polls issue snapshots and submits a fresh application after close. It prints the outcome counts and latency percentiles, then checks receipts, PAN limits, balances and Prometheus samples against the observed outcomes. A failed check exits with a nonzero status. Each run adds persistent test data.
 
 ## Deployment and observation
 
