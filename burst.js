@@ -22,6 +22,19 @@ async function admin(path,body) {
   assert(r.status < 300 && r.body, `${path} returned HTTP ${r.status} (${r.body?.reason || 'invalid response'})`);
   return r.body;
 }
+// Client registration is idempotent, and minting a replacement token is safe.
+// Only these setup calls retry a failed connection. Every measured attempt is counted once.
+let setupConnectionRetries = 0;
+async function setupRequest(path,body) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await admin(path,body); }
+    catch (error) {
+      if (error.cause?.code !== 'UND_ERR_CONNECT_TIMEOUT' || attempt >= 3) throw error;
+      setupConnectionRetries++;
+      await new Promise(resolve => setTimeout(resolve,250 * (2 ** attempt)));
+    }
+  }
+}
 async function pool(length,work) {
   let next = 0;
   await Promise.all(Array.from({length:Math.min(length,concurrency)},async () => {
@@ -35,10 +48,11 @@ await pool(count,async i => {
   const panIndex = panIndexFor(i);
   const prefix = String.fromCharCode(65+Math.floor(panIndex/10000)%26);
   const pan = 'TEST'+prefix+String(panIndex%10000).padStart(4,'0')+'Z';
-  await admin('/clients',{client_code,pan,category:'IV'});
-  tokens[i] = (await admin('/auth/token',{client_code})).token;
+  await setupRequest('/clients',{client_code,pan,category:'IV'});
+  tokens[i] = (await setupRequest('/auth/token',{client_code})).token;
   assert(typeof tokens[i] === 'string' && tokens[i].length > 0, 'Token missing from successful response');
 });
+console.error(`Seeded ${count} clients with ${setupConnectionRetries} connection retries. Starting application burst.`);
 const quota = Math.floor(count*0.25)*12;
 const issue = await admin('/issues',{name:'burst-'+run,face_value_paise:100000,min_units:10,
   categories:[{code:'IV',quota_units:quota,per_pan_limit_paise:1200000}],
@@ -132,7 +146,7 @@ await Promise.all([runApplications().finally(() => { active = false; }),poll()])
 const final = await state();
 delays.sort((a,b) => a-b);
 const percentile = p => Math.round(delays[Math.max(0,Math.ceil(delays.length*p)-1)]);
-console.log(JSON.stringify({issue:issue.id,requests:delays.length,outcomes,p50_ms:percentile(.5),p99_ms:percentile(.99),snapshots,categories:final.categories,series:final.series},null,2));
+console.log(JSON.stringify({issue:issue.id,requests:delays.length,setupConnectionRetries,outcomes,p50_ms:percentile(.5),p99_ms:percentile(.99),snapshots,categories:final.categories,series:final.series},null,2));
 assert.equal(final.status,'closed');
 assert.deepEqual(final,closedState,'Book changed after close');
 assert.equal(delays.length,count+Math.ceil(count/10));

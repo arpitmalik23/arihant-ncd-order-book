@@ -1,5 +1,7 @@
 # Arihant NCD public issue order book
 
+The evaluation API runs at **https://34.27.255.189**. Check [readiness](https://34.27.255.189/readyz) and [Prometheus metrics](https://34.27.255.189/metrics). The admin key is shared privately.
+
 A JSON HTTP service for first-come-first-served NCD applications. Each successful application takes units from one category and one or more series in a single SQLite transaction. Amounts use integer paise and coupon rates use basis points.
 
 ## Start
