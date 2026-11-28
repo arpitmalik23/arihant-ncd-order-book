@@ -60,3 +60,11 @@ During the architecture review, the same 2,000-client workload at 64 concurrent 
 ## Repeat the tests
 
 Run `npm test` with Node.js 24. To repeat the load test, start a local test instance, set `ADMIN_KEY` to its admin key, and run `node burst.js http://127.0.0.1:8080` with the default client and concurrency settings. [Setup and burst instructions](README.md#tests-and-opening-minute-burst)
+
+## Google Cloud deployment verification
+
+The deployed revision passed all 8 automated tests inside its Docker image. The public API at `https://34.27.255.189` returned healthy liveness, database readiness and Prometheus responses over a publicly trusted TLS certificate.
+
+The final external HTTP/2 load test submitted **22,000 application requests** using 20,000 clients and 256 concurrent workflows. It exited with code 0, with **0 HTTP 5xx responses**, **0 transport errors**, 5,000 accepted applications and 60,000 accepted category units. All 66 snapshots reconciled. Client-measured application latency was 406 ms at p50 and 2,331 ms at p99.
+
+The API container was restarted after a prior sold-out run. Its issue state before and after restart was byte-identical, confirming that the SQLite order book remained on persistent storage. A sampled structured application-log recording is stored in `evidence/public-burst.cast`.
