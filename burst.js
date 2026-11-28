@@ -52,7 +52,7 @@ await pool(count,async i => {
   tokens[i] = (await setupRequest('/auth/token',{client_code})).token;
   assert(typeof tokens[i] === 'string' && tokens[i].length > 0, 'Token missing from successful response');
 });
-console.error(`Seeded ${count} clients with ${setupConnectionRetries} connection retries. Starting application burst.`);
+console.log(`Seeded ${count} clients with ${setupConnectionRetries} connection retries. Starting application burst.`);
 const quota = Math.floor(count*0.25)*12;
 const issue = await admin('/issues',{name:'burst-'+run,face_value_paise:100000,min_units:10,
   categories:[{code:'IV',quota_units:quota,per_pan_limit_paise:1200000}],

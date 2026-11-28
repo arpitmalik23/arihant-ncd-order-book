@@ -7,7 +7,7 @@ const sessions = Array.from({length:4}, () => connect(origin));
 let next = 0;
 try {
   await Promise.all(sessions.map(session => once(session, 'remoteSettings')));
-  console.error('HTTP/2 connected on four TLS sessions.');
+  console.log('HTTP/2 connected on four TLS sessions.');
   globalThis.fetch = async (url, options = {}) => {
     const target = new URL(url);
     if (target.origin !== origin) throw Error('Unexpected target origin');
